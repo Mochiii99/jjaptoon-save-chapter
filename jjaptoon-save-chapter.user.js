@@ -1,12 +1,11 @@
 // ==UserScript==
 // @name         Jjaptoon Save Chapter
 // @namespace    jjaptoon.save-chapter
-// @version      1.1.5
-// @description  Floating one-chip saver for Jjaptoon reader pages: packs chapter images into a single ZIP file and downloads it via the browser download manager.
+// @version      1.1.6
+// @description  Floating one-chip saver for Jjaptoon reader pages: packs chapter images into a single ZIP file and downloads it via the browser.
 // @author       tamvanpr
 // @include      /^https?:\/\/([a-z0-9-]+\.)*jjaptoon\d*\.com\/.*$/
 // @grant        GM_xmlhttpRequest
-// @grant        GM_download
 // @connect      *
 // @run-at       document-idle
 // @noframes
@@ -23,7 +22,6 @@
   const BATCH = 24;              // keys signed per visitsign request
   const CONCURRENT = 6;          // concurrent image downloads
   const IMG_TIMEOUT = 15000;     // ms, GM fetch
-  const DL_TIMEOUT = 10000;      // ms, GM_download stall guard
 
   const log = (...a) => { try { console.info('[jjaptoon-sav]', ...a); } catch (_) {} };
 
@@ -191,9 +189,9 @@
       headers: { 'Content-Type': 'application/json', 'Accept': 'application/json, text/plain, */*', 'os': 'pc', 'sign': sign },
       body: JSON.stringify({ val })
     });
-    if (!r.ok) throw new Error('visitsign HTTP ' + r.status);
+    if (!r.ok) throw Object.assign(new Error('visitsign HTTP ' + r.status), { status: r.status });
     const j = await r.json();
-    if (j.code !== 200) throw new Error('visitsign code ' + j.code + ' ' + (j.message || ''));
+    if (j.code !== 200) throw Object.assign(new Error('visitsign code ' + j.code + ' ' + (j.message || '')), { status: j.code });
     const dec = await crypto.subtle.decrypt({ name: 'AES-CBC', iv: K.iv }, K.aes, b64ToBuf(j.data));
     const arr = JSON.parse(new TextDecoder().decode(dec)).data;
     if (!Array.isArray(arr) || arr.length !== keys.length) throw new Error('visitsign response mismatch');
@@ -217,9 +215,13 @@
   function gmGetOnce(url, timeout) {
     return new Promise((res, rej) => {
       let done = false;
+      let req = null;
       let logged = false;
       const fin = (fn, v) => { if (done) return; done = true; clearTimeout(w); fn(v); };
-      const w = setTimeout(() => fin(rej, new Error('GM_xmlhttpRequest stall (>20s)')), 20000);
+      const w = setTimeout(() => {
+        fin(rej, new Error('GM_xmlhttpRequest stall'));
+        try { if (req && req.abort) req.abort(); } catch (_) {}
+      }, timeout + 5000);
       const ok = (x) => {
         if (!logged) { logged = true; log('GM response', x.status, typeof x.response, x.response && x.response.size || (x.response && x.response.byteLength) || 0); }
         if (x && x.status >= 200 && x.status < 300 && x.response != null) {
@@ -229,7 +231,7 @@
         }
       };
       try {
-        GM_xmlhttpRequest({
+        req = GM_xmlhttpRequest({
           method: 'GET', url, responseType: 'arraybuffer', timeout: timeout,
           onload: ok,          // Tampermonkey
           onresponse: ok,      // Violentmonkey / Greasemonkey
@@ -247,6 +249,7 @@
     try {
       return await gmGetOnce(url, IMG_TIMEOUT);
     } catch (e) {
+      if (e.status === 403) throw e; // expired URL: caller re-signs
       log('retry gambar:', e.message);
       await new Promise((r) => setTimeout(r, 600));
       return await gmGetOnce(url, IMG_TIMEOUT + 10000);
@@ -262,15 +265,6 @@
     setTimeout(() => URL.revokeObjectURL(u), 120000);
   }
 
-  async function deliverZip(blob, name) {
-    // Primary: browser's own download manager (works on Android Chrome / Samsung / Quetta).
-    saveBlob(blob, name);
-    log('saveBlob triggered:', name, blob.size, 'bytes');
-    // Optional secondary path only if GM_download exists and blob saving was blocked.
-    // Kept manual (tap chip again) to avoid double downloads.
-    return 'browser';
-  }
-
   // ---------- UI ----------
   const el = (tag, css, text) => {
     const n = document.createElement(tag);
@@ -284,7 +278,7 @@
   const fill = el('div', 'width:0%;height:100%;background:#22c55e;transition:width .2s');
   const badge = el('span', 'font-size:11px;padding:2px 8px;border-radius:999px;background:#1f2937');
   bar.appendChild(fill);
-  chip.append(label, bar, badge, el('span', 'font-size:10px;opacity:.55', 'v1.1.5'));
+  chip.append(label, bar, badge, el('span', 'font-size:10px;opacity:.55', 'v1.1.6'));
   document.body.appendChild(chip);
 
   const progress = (pct, color) => { fill.style.width = pct + '%'; fill.style.background = color || '#22c55e'; };
@@ -327,122 +321,144 @@
     badge.textContent = '';
     badge.style.background = '#1f2937';
     if (!mm) { page = null; chip.style.display = 'none'; return; }
-    page = { toonId: +mm[1], ord: +mm[2], meta: null, loading: false, zipBlob: null };
+    page = { toonId: +mm[1], ord: +mm[2], meta: null, loading: false, zipBlob: null, files: null };
     chip.style.display = 'flex';
     if (!hasXhr) { label.textContent = 'pasang via Tampermonkey'; return; }
     loadMeta(page);
   }
   const hasXhr = typeof GM_xmlhttpRequest === 'function';
 
+  async function sign(keys) {
+    try {
+      return await signBatch(keys, await getKeys());
+    } catch (e) {
+      if (e.status !== 403) throw e;
+      return await signBatch(keys, await getKeys()); // retry once with fresh keys
+    }
+  }
+
+  function buildZip(p, partial) {
+    const { ext } = p.meta;
+    const got = [];
+    // page order, at least 3 digits so every comic reader sorts correctly
+    p.files.forEach((data, i) => { if (data) got.push({ name: String(i + 1).padStart(3, '0') + '.' + ext, data }); });
+    const name = 'jja_' + p.toonId + '_ch' + p.ord + (partial ? '_kurang' : '') + '.zip';
+    return { blob: makeZip(got), name, count: got.length };
+  }
+
   async function saveChapter(p) {
-    const me = run = { abort: false };
+    const me = run = { abort: false, p };
     const { ch, pad, ext } = p.meta;
     const total = +ch.dirRan || 0;
-    let completed = 0;
-    let failed = 0;
+    // pages that already succeeded are kept on p, so a later tap only fetches the rest
+    if (!p.files) p.files = new Array(total).fill(null);
+    const files = p.files;
+    const count = () => files.filter(Boolean).length;
 
     const say = (text, color) => {
-      phaseText = text;
       if (p !== page) return;
+      phaseText = text;
       label.textContent = text;
-      progress(total ? 100 * completed / total : 0, color);
+      progress(total ? 100 * count() / total : 0, color);
     };
-    // Make each step visible on mobile even if the next step finishes in <1 frame
-    const step = async (text, fn) => {
-      say(text, '#38bdf8');
-      await new Promise((r) => setTimeout(r, 180));
-      return await fn();
-    };
+    const stopped = () => say('\u23f9 stop di ' + count() + '/' + total + ' (tap = lanjut)', '#f59e0b');
 
     try {
       if (!total) throw new Error('jumlah halaman 0');
-      say('siapkan kunci...');
-      const K = await step('\u2b07 tanda tangan 1/1...', () => getKeys());
       const dir = String(ch.contentDir).trim().replace(/\/+$/, '');
-      const nums = Array.from({ length: total }, (_, i) => String(i + 1).padStart(pad, '0'));
-      const nBatch = Math.ceil(total / BATCH);
-      const files = [];
-      const urlsMap = new Array(total);
+      const keyOf = (i) => dir + '/' + String(i + 1).padStart(pad, '0') + '.' + ext;
+      const todo = [];
+      for (let i = 0; i < total; i++) if (!files[i]) todo.push(i);
+      const urls = [];
 
-      // 1. Sign all batches (fast; label kept visible via step())
-      for (let b = 0; b < total && !me.abort; b += BATCH) {
-        const part = nums.slice(b, b + BATCH);
-        const keys = part.map((n) => dir + '/' + n + '.' + ext);
-        const urls = await step('\u2b07 tanda tangan ' + (b / BATCH + 1) + '/' + nBatch + '...', async () => {
-          try {
-            return await signBatch(keys, K);
-          } catch (e) {
-            if (e.status === 403) {
-              const K2 = await getKeys();
-              return await signBatch(keys, K2);
-            }
-            throw e;
-          }
-        });
-        for (let i = 0; i < urls.length; i++) urlsMap[b + i] = urls[i];
+      // 1. sign only the missing pages
+      const nBatch = Math.ceil(todo.length / BATCH);
+      for (let b = 0; b < todo.length; b += BATCH) {
+        if (me.abort) return stopped();
+        const part = todo.slice(b, b + BATCH);
+        say('\u2b07 tanda tangan ' + (b / BATCH + 1) + '/' + nBatch + '...', '#38bdf8');
+        const signed = await sign(part.map(keyOf));
+        part.forEach((idx, k) => { urls[idx] = signed[k]; });
       }
-      if (me.abort) return;
+      if (me.abort) return stopped();
 
-      // 2. Download all images with concurrency limit
-      say('unduh 0/' + total + '...');
-      await new Promise((r) => setTimeout(r, 180));
-      let index = 0;
+      // 2. download with concurrency limit
+      say('unduh ' + count() + '/' + total + '...');
+      let next = 0, failed = 0;
       async function worker() {
-        while (index < total && !me.abort) {
-          const idx = index++;
-          const n = nums[idx];
+        while (next < todo.length && !me.abort) {
+          const idx = todo[next++];
           try {
-            const buf = await gmGet(urlsMap[idx]);
-            files.push({ name: n + '.' + ext, data: buf });
-            completed++;
+            try {
+              files[idx] = await gmGet(urls[idx]);
+            } catch (e) {
+              if (e.status !== 403) throw e;
+              files[idx] = await gmGet((await sign([keyOf(idx)]))[0]); // URL expired
+            }
           } catch (e) {
-            log('gagal hlm ' + n, e.message);
+            log('gagal hlm ' + (idx + 1), e.message);
             failed++;
-            completed++;
           }
-          say('unduh ' + completed + '/' + total + (failed ? ' (' + failed + ' gagal)' : '') + '...');
+          say('unduh ' + count() + '/' + total + (failed ? ' (' + failed + ' gagal)' : '') + '...');
         }
       }
-      const workers = [];
-      for (let w = 0; w < Math.min(CONCURRENT, total); w++) workers.push(worker());
-      await Promise.all(workers);
-      if (me.abort) { say('\u23f9 stop di ' + completed + '/' + total, '#f59e0b'); return; }
-      if (!files.length) throw new Error('tidak ada gambar berhasil diunduh');
+      await Promise.all(Array.from({ length: Math.min(CONCURRENT, todo.length) }, worker));
+      if (me.abort) return stopped();
 
-      // 3. Build single ZIP and download once
+      const missing = total - count();
+      if (missing === total) throw new Error('tidak ada gambar berhasil diunduh');
+      if (missing) {
+        say('\u26a0 ' + missing + ' gagal (tap = ulangi, tahan = simpan apa adanya)', '#f59e0b');
+        return;
+      }
+
+      // 3. complete: build ZIP once
       say('\uD83D\uDCE6 buat ZIP...');
-      const zipBlob = makeZip(files);
-      const zipName = 'jja_' + p.toonId + '_ch' + p.ord + '.zip';
-      p.zipBlob = zipBlob;
-      p.zipName = zipName;
-      await deliverZip(zipBlob, zipName);
-      progress(100, '#22c55e');
-      say('\u2713 ' + files.length + ' hlm \u2192 ' + zipName + ' (tap = simpan ulang)', '#22c55e');
-      log('ZIP siap:', zipName, zipBlob.size, 'bytes,', files.length, 'files');
+      const z = buildZip(p, false);
+      p.zipBlob = z.blob;
+      p.zipName = z.name;
+      saveBlob(z.blob, z.name);
+      say('\u2713 ' + z.count + ' hlm \u2192 ' + z.name + ' (tap = simpan ulang)');
+      log('ZIP siap:', z.name, z.blob.size, 'bytes,', z.count, 'files');
     } catch (e) {
-      say('\u2717 ' + e.message, '#ef4444');
+      say('\u2717 ' + e.message + ' (tap = coba lagi)', '#ef4444');
       log('error:', e.message, e.stack);
     } finally {
       if (run === me) run = null;
     }
   }
 
-  let pressT = null, held = false;
+  // hold 700ms: stop a running job, or (when idle) save an incomplete ZIP on release
+  let pressT = null, held = false, wantPartial = false;
   chip.addEventListener('pointerdown', () => {
     held = false;
+    wantPartial = false;
     clearTimeout(pressT);
     pressT = setTimeout(() => {
       held = true;
-      if (run) { run.abort = true; label.textContent = 'menghentikan...'; }
+      if (run && run.p === page) { run.abort = true; label.textContent = 'menghentikan...'; }
+      else if (page && !page.zipBlob && page.files && page.files.some(Boolean)) {
+        wantPartial = true;
+        held = true; // swallow the click that follows pointerup
+        label.textContent = 'lepas untuk simpan';
+      }
     }, 700);
   });
-  ['pointerup', 'pointerleave', 'pointercancel'].forEach((ev) => chip.addEventListener(ev, () => clearTimeout(pressT)));
+  chip.addEventListener('pointerup', () => {
+    clearTimeout(pressT);
+    if (!wantPartial || !page) return;
+    wantPartial = false;
+    const z = buildZip(page, true);
+    saveBlob(z.blob, z.name);
+    label.textContent = '\u26a0 ' + z.count + ' hlm \u2192 ' + z.name + ' (tap = ulangi sisanya)';
+  });
+  ['pointerleave', 'pointercancel'].forEach((ev) => chip.addEventListener(ev, () => clearTimeout(pressT)));
   chip.addEventListener('contextmenu', (e) => e.preventDefault());
 
   chip.addEventListener('click', () => {
     if (held) { held = false; return; }
     if (!page || !hasXhr) return;
-    if (run) { label.textContent = phaseText + ' (tahan = stop)'; return; }
+    if (run && run.p === page) { label.textContent = phaseText + ' (tahan = stop)'; return; }
     if (page.zipBlob) {
       saveBlob(page.zipBlob, page.zipName);
       label.textContent = '\u2713 simpan ulang ' + page.zipName;
