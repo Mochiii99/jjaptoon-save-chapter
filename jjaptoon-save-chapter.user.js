@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Jjaptoon Save Chapter
 // @namespace    jjaptoon.save-chapter
-// @version      1.1.4
+// @version      1.1.5
 // @description  Floating one-chip saver for Jjaptoon reader pages: packs chapter images into a single ZIP file and downloads it via the browser download manager.
 // @author       tamvanpr
 // @include      /^https?:\/\/([a-z0-9-]+\.)*jjaptoon\d*\.com\/.*$/
@@ -284,7 +284,7 @@
   const fill = el('div', 'width:0%;height:100%;background:#22c55e;transition:width .2s');
   const badge = el('span', 'font-size:11px;padding:2px 8px;border-radius:999px;background:#1f2937');
   bar.appendChild(fill);
-  chip.append(label, bar, badge, el('span', 'font-size:10px;opacity:.55', 'v1.1.4'));
+  chip.append(label, bar, badge, el('span', 'font-size:10px;opacity:.55', 'v1.1.5'));
   document.body.appendChild(chip);
 
   const progress = (pct, color) => { fill.style.width = pct + '%'; fill.style.background = color || '#22c55e'; };
@@ -347,39 +347,45 @@
       label.textContent = text;
       progress(total ? 100 * completed / total : 0, color);
     };
+    // Make each step visible on mobile even if the next step finishes in <1 frame
+    const step = async (text, fn) => {
+      say(text, '#38bdf8');
+      await new Promise((r) => setTimeout(r, 180));
+      return await fn();
+    };
 
     try {
       if (!total) throw new Error('jumlah halaman 0');
       say('siapkan kunci...');
-      const K = await getKeys();
+      const K = await step('\u2b07 tanda tangan 1/1...', () => getKeys());
       const dir = String(ch.contentDir).trim().replace(/\/+$/, '');
       const nums = Array.from({ length: total }, (_, i) => String(i + 1).padStart(pad, '0'));
       const nBatch = Math.ceil(total / BATCH);
       const files = [];
       const urlsMap = new Array(total);
 
-      // 1. Sign all batches
+      // 1. Sign all batches (fast; label kept visible via step())
       for (let b = 0; b < total && !me.abort; b += BATCH) {
         const part = nums.slice(b, b + BATCH);
         const keys = part.map((n) => dir + '/' + n + '.' + ext);
-        say('\u2b07 tanda tangan ' + (b / BATCH + 1) + '/' + nBatch + '...');
-        let urls;
-        try {
-          urls = await signBatch(keys, K);
-        } catch (e) {
-          if (e.status === 403) {
-            const K2 = await getKeys();
-            urls = await signBatch(keys, K2);
-          } else {
+        const urls = await step('\u2b07 tanda tangan ' + (b / BATCH + 1) + '/' + nBatch + '...', async () => {
+          try {
+            return await signBatch(keys, K);
+          } catch (e) {
+            if (e.status === 403) {
+              const K2 = await getKeys();
+              return await signBatch(keys, K2);
+            }
             throw e;
           }
-        }
+        });
         for (let i = 0; i < urls.length; i++) urlsMap[b + i] = urls[i];
       }
       if (me.abort) return;
 
       // 2. Download all images with concurrency limit
       say('unduh 0/' + total + '...');
+      await new Promise((r) => setTimeout(r, 180));
       let index = 0;
       async function worker() {
         while (index < total && !me.abort) {
