@@ -1,11 +1,10 @@
 // ==UserScript==
 // @name         Jjaptoon Save Chapter
 // @namespace    jjaptoon.save-chapter
-// @version      1.1.0
-// @description  Floating one-chip saver for Jjaptoon reader pages: packs chapter images into a single clean ZIP file and downloads it instantly.
+// @version      1.1.1
+// @description  Floating one-chip saver for Jjaptoon reader pages: packs chapter images into a single ZIP file and downloads it via the browser download manager.
 // @author       tamvanpr
 // @include      /^https?:\/\/([a-z0-9-]+\.)*jjaptoon\d*\.com\/.*$/
-// @require      https://cdn.jsdelivr.net/npm/jszip@3.10.1/dist/jszip.min.js
 // @grant        GM_xmlhttpRequest
 // @grant        GM_download
 // @connect      *
@@ -24,11 +23,9 @@
   const BATCH = 24;              // keys signed per visitsign request
   const CONCURRENT = 6;          // concurrent image downloads
   const IMG_TIMEOUT = 30000;     // ms, GM fetch
-  const DL_TIMEOUT = 60000;      // ms, GM_download stall guard
+  const DL_TIMEOUT = 10000;      // ms, GM_download stall guard
 
   const log = (...a) => { try { console.info('[jjaptoon-sav]', ...a); } catch (_) {} };
-  const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
-  const hasXhr = typeof GM_xmlhttpRequest === 'function';
 
   // ---------- base64 helpers ----------
   const b64ToBuf = (b64) => {
@@ -44,6 +41,80 @@
       s += String.fromCharCode.apply(null, u8.subarray(i, i + 0x8000));
     return btoa(s);
   };
+
+  // ---------- ZIP writer (store-only, no external library) ----------
+  const CRC_TABLE = new Uint32Array(256);
+  for (let i = 0; i < 256; i++) {
+    let c = i;
+    for (let k = 0; k < 8; k++) c = (c & 1) ? (0xEDB88320 ^ (c >>> 1)) : (c >>> 1);
+    CRC_TABLE[i] = c >>> 0;
+  }
+  function crc32(u8) {
+    let c = 0xFFFFFFFF;
+    for (let i = 0; i < u8.length; i++) c = CRC_TABLE[(c ^ u8[i]) & 0xFF] ^ (c >>> 8);
+    return (c ^ 0xFFFFFFFF) >>> 0;
+  }
+  function makeZip(files) {
+    const enc = new TextEncoder();
+    const parts = [], central = [];
+    let offset = 0;
+    for (const f of files) {
+      const name = enc.encode(f.name);
+      const data = f.data instanceof Uint8Array ? f.data : new Uint8Array(f.data);
+      const crc = crc32(data);
+      const lh = new Uint8Array(30 + name.length);
+      const lv = new DataView(lh.buffer);
+      lv.setUint32(0, 0x04034b50, true);
+      lv.setUint16(4, 20, true);
+      lv.setUint16(6, 0x0800, true);
+      lv.setUint16(8, 0, true);          // STORE (JPEG/PNG already compressed)
+      lv.setUint16(10, 0, true);
+      lv.setUint16(12, 0, true);
+      lv.setUint32(14, crc, true);
+      lv.setUint32(18, data.length, true);
+      lv.setUint32(22, data.length, true);
+      lv.setUint16(26, name.length, true);
+      lv.setUint16(28, 0, true);
+      lh.set(name, 30);
+      parts.push(lh, data);
+
+      const ch = new Uint8Array(46 + name.length);
+      const cv = new DataView(ch.buffer);
+      cv.setUint32(0, 0x02014b50, true);
+      cv.setUint16(4, 20, true);
+      cv.setUint16(6, 20, true);
+      cv.setUint16(8, 0x0800, true);
+      cv.setUint16(10, 0, true);
+      cv.setUint16(12, 0, true);
+      cv.setUint16(14, 0, true);
+      cv.setUint32(16, crc, true);
+      cv.setUint32(20, data.length, true);
+      cv.setUint32(24, data.length, true);
+      cv.setUint16(28, name.length, true);
+      cv.setUint16(30, 0, true);
+      cv.setUint16(32, 0, true);
+      cv.setUint16(34, 0, true);
+      cv.setUint16(36, 0, true);
+      cv.setUint32(38, 0, true);
+      cv.setUint32(42, offset, true);
+      ch.set(name, 46);
+      central.push(ch);
+      offset += lh.length + data.length;
+    }
+    let cSize = 0;
+    for (const c of central) cSize += c.length;
+    const eocd = new Uint8Array(22);
+    const ev = new DataView(eocd.buffer);
+    ev.setUint32(0, 0x06054b50, true);
+    ev.setUint16(4, 0, true);
+    ev.setUint16(6, 0, true);
+    ev.setUint16(8, files.length, true);
+    ev.setUint16(10, files.length, true);
+    ev.setUint32(12, cSize, true);
+    ev.setUint32(16, offset, true);
+    ev.setUint16(20, 0, true);
+    return new Blob([...parts, ...central, eocd], { type: 'application/zip' });
+  }
 
   // ---------- RSA-PKCS1-v1_5 public encrypt (BigInt) ----------
   function rsaSpki(pubB64) {
@@ -147,12 +218,22 @@
     });
   }
 
-  function saveBlob(bytes, name) {
-    const u = URL.createObjectURL(new Blob([bytes], { type: 'application/zip' }));
+  function saveBlob(blob, name) {
+    const u = URL.createObjectURL(blob);
     const a = document.createElement('a');
     a.href = u; a.download = name;
+    a.style.cssText = 'display:none';
     document.body.appendChild(a); a.click(); a.remove();
-    setTimeout(() => URL.revokeObjectURL(u), 60000);
+    setTimeout(() => URL.revokeObjectURL(u), 120000);
+  }
+
+  async function deliverZip(blob, name) {
+    // Primary: browser's own download manager (works on Android Chrome / Samsung / Quetta).
+    saveBlob(blob, name);
+    log('saveBlob triggered:', name, blob.size, 'bytes');
+    // Optional secondary path only if GM_download exists and blob saving was blocked.
+    // Kept manual (tap chip again) to avoid double downloads.
+    return 'browser';
   }
 
   // ---------- UI ----------
@@ -168,7 +249,7 @@
   const fill = el('div', 'width:0%;height:100%;background:#22c55e;transition:width .2s');
   const badge = el('span', 'font-size:11px;padding:2px 8px;border-radius:999px;background:#1f2937');
   bar.appendChild(fill);
-  chip.append(label, bar, badge, el('span', 'font-size:10px;opacity:.55', 'v1.1.0'));
+  chip.append(label, bar, badge, el('span', 'font-size:10px;opacity:.55', 'v1.1.1'));
   document.body.appendChild(chip);
 
   const progress = (pct, color) => { fill.style.width = pct + '%'; fill.style.background = color || '#22c55e'; };
@@ -210,11 +291,12 @@
     badge.textContent = '';
     badge.style.background = '#1f2937';
     if (!mm) { page = null; chip.style.display = 'none'; return; }
-    page = { toonId: +mm[1], ord: +mm[2], meta: null, loading: false };
+    page = { toonId: +mm[1], ord: +mm[2], meta: null, loading: false, zipBlob: null };
     chip.style.display = 'flex';
-    if (!hasXhr || typeof JSZip === 'undefined') { label.textContent = 'pasang via Tampermonkey'; return; }
+    if (!hasXhr) { label.textContent = 'pasang via Tampermonkey'; return; }
     loadMeta(page);
   }
+  const hasXhr = typeof GM_xmlhttpRequest === 'function';
 
   async function saveChapter(p) {
     const me = run = { abort: false };
@@ -235,8 +317,7 @@
       const dir = String(ch.contentDir).trim().replace(/\/+$/, '');
       const nums = Array.from({ length: total }, (_, i) => String(i + 1).padStart(pad, '0'));
       const nBatch = Math.ceil(total / BATCH);
-
-      const zip = new JSZip();
+      const files = [];
       const urlsMap = new Array(total);
 
       // 1. Sign all batches
@@ -249,16 +330,13 @@
           urls = await signBatch(keys, K);
         } catch (e) {
           if (e.status === 403) {
-            // re-sign once
             const K2 = await getKeys();
             urls = await signBatch(keys, K2);
           } else {
             throw e;
           }
         }
-        for (let i = 0; i < urls.length; i++) {
-          urlsMap[b + i] = urls[i];
-        }
+        for (let i = 0; i < urls.length; i++) urlsMap[b + i] = urls[i];
       }
       if (me.abort) return;
 
@@ -269,71 +347,38 @@
         while (index < total && !me.abort) {
           const idx = index++;
           const n = nums[idx];
-          const fname = n + '.' + ext;
           try {
             const buf = await gmGet(urlsMap[idx]);
-            zip.file(fname, buf);
+            files.push({ name: n + '.' + ext, data: buf });
             completed++;
-            say('unduh ' + completed + '/' + total + '...');
           } catch (e) {
             log('gagal hlm ' + n, e.message);
-            completed++; // count attempted to avoid freeze
-            say('unduh ' + completed + '/' + total + '...');
+            completed++;
           }
+          say('unduh ' + completed + '/' + total + '...');
         }
       }
-
       const workers = [];
-      for (let w = 0; w < Math.min(CONCURRENT, total); w++) {
-        workers.push(worker());
-      }
+      for (let w = 0; w < Math.min(CONCURRENT, total); w++) workers.push(worker());
       await Promise.all(workers);
-      if (me.abort) {
-        say('\u23f9 stop di ' + completed + '/' + total, '#f59e0b');
-        return;
-      }
+      if (me.abort) { say('\u23f9 stop di ' + completed + '/' + total, '#f59e0b'); return; }
+      if (!files.length) throw new Error('tidak ada gambar berhasil diunduh');
 
-      // 3. Generate ZIP blob
+      // 3. Build single ZIP and download once
       say('\uD83D\uDCE6 buat ZIP...');
-      const zipBlob = await zip.generateAsync({ type: 'blob' }, (metadata) => {
-        if (p === page) {
-          say('\uD83D\uDCE6 kompresi ' + Math.round(metadata.percent) + '%...');
-        }
-      });
-
+      const zipBlob = makeZip(files);
       const zipName = 'jja_' + p.toonId + '_ch' + p.ord + '.zip';
-      if (typeof GM_download === 'function') {
-        try {
-          await new Promise((res, rej) => {
-            let done = false;
-            const t = setTimeout(() => { if (!done) { done = true; rej(new Error('GM_download stall')); } }, DL_TIMEOUT);
-            GM_download({
-              url: URL.createObjectURL(zipBlob),
-              name: zipName,
-              filename: zipName,
-              saveAs: false,
-              onload: () => { if (!done) { done = true; clearTimeout(t); res(); } },
-              oncomplete: () => { if (!done) { done = true; clearTimeout(t); res(); } },
-              onerror: (e) => { if (!done) { done = true; clearTimeout(t); rej(new Error(e && e.message || 'error')); } },
-              ontimeout: () => { if (!done) { done = true; clearTimeout(t); rej(new Error('timeout')); } }
-            });
-          });
-          say('\u2713 ZIP ke Download/', '#22c55e');
-        } catch (err) {
-          log('GM_download ZIP failed, fallback saveBlob:', err.message);
-          saveBlob(zipBlob, zipName);
-          say('\u2713 ZIP tersimpan', '#22c55e');
-        }
-      } else {
-        saveBlob(zipBlob, zipName);
-        say('\u2713 ZIP tersimpan', '#22c55e');
-      }
-      log('chapter saved as ZIP');
+      p.zipBlob = zipBlob;
+      p.zipName = zipName;
+      await deliverZip(zipBlob, zipName);
+      progress(100, '#22c55e');
+      say('\u2713 ' + files.length + ' hlm \u2192 ' + zipName + ' (tap = simpan ulang)', '#22c55e');
+      log('ZIP siap:', zipName, zipBlob.size, 'bytes,', files.length, 'files');
     } catch (e) {
       say('\u2717 ' + e.message, '#ef4444');
       log('error:', e.message, e.stack);
     } finally {
-      run = null;
+      if (run === me) run = null;
     }
   }
 
@@ -351,8 +396,14 @@
 
   chip.addEventListener('click', () => {
     if (held) { held = false; return; }
-    if (!page || !hasXhr || typeof JSZip === 'undefined') return;
+    if (!page || !hasXhr) return;
     if (run) { label.textContent = '\u23f3 sedang jalan... (tahan = stop)'; return; }
+    if (page.zipBlob) {
+      saveBlob(page.zipBlob, page.zipName);
+      label.textContent = '\u2713 simpan ulang ' + page.zipName;
+      log('simpan ulang:', page.zipName);
+      return;
+    }
     if (page.meta) saveChapter(page);
     else loadMeta(page);
   });
