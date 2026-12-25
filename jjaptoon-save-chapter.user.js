@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Jjaptoon Save Chapter
 // @namespace    jjaptoon.save-chapter
-// @version      1.1.1
+// @version      1.1.2
 // @description  Floating one-chip saver for Jjaptoon reader pages: packs chapter images into a single ZIP file and downloads it via the browser download manager.
 // @author       tamvanpr
 // @include      /^https?:\/\/([a-z0-9-]+\.)*jjaptoon\d*\.com\/.*$/
@@ -249,7 +249,7 @@
   const fill = el('div', 'width:0%;height:100%;background:#22c55e;transition:width .2s');
   const badge = el('span', 'font-size:11px;padding:2px 8px;border-radius:999px;background:#1f2937');
   bar.appendChild(fill);
-  chip.append(label, bar, badge, el('span', 'font-size:10px;opacity:.55', 'v1.1.1'));
+  chip.append(label, bar, badge, el('span', 'font-size:10px;opacity:.55', 'v1.1.2'));
   document.body.appendChild(chip);
 
   const progress = (pct, color) => { fill.style.width = pct + '%'; fill.style.background = color || '#22c55e'; };
