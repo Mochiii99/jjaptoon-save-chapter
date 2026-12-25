@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Jjaptoon Save Chapter
 // @namespace    jjaptoon.save-chapter
-// @version      1.1.3
+// @version      1.1.4
 // @description  Floating one-chip saver for Jjaptoon reader pages: packs chapter images into a single ZIP file and downloads it via the browser download manager.
 // @author       tamvanpr
 // @include      /^https?:\/\/([a-z0-9-]+\.)*jjaptoon\d*\.com\/.*$/
@@ -22,7 +22,7 @@
   const site = location.origin;
   const BATCH = 24;              // keys signed per visitsign request
   const CONCURRENT = 6;          // concurrent image downloads
-  const IMG_TIMEOUT = 30000;     // ms, GM fetch
+  const IMG_TIMEOUT = 15000;     // ms, GM fetch
   const DL_TIMEOUT = 10000;      // ms, GM_download stall guard
 
   const log = (...a) => { try { console.info('[jjaptoon-sav]', ...a); } catch (_) {} };
@@ -201,21 +201,56 @@
   }
 
   // ---------- download ----------
-  function gmGet(url) {
+  async function toBytes(x) {
+    const r = x.response;
+    if (r instanceof ArrayBuffer) return r;
+    if (r instanceof Uint8Array) return r.buffer;
+    if (r && typeof r.arrayBuffer === 'function') return await r.arrayBuffer(); // Blob (some TM builds)
+    if (typeof r === 'string') {
+      const u = new Uint8Array(r.length);
+      for (let i = 0; i < r.length; i++) u[i] = r.charCodeAt(i) & 0xff;
+      return u.buffer;
+    }
+    throw new Error('respons gambar kosong / tak dikenali');
+  }
+
+  function gmGetOnce(url, timeout) {
     return new Promise((res, rej) => {
       let done = false;
+      let logged = false;
       const fin = (fn, v) => { if (done) return; done = true; clearTimeout(w); fn(v); };
-      const w = setTimeout(() => fin(rej, new Error('GM_xmlhttpRequest stall (>90s)')), 90000);
-      GM_xmlhttpRequest({
-        method: 'GET', url, responseType: 'arraybuffer', timeout: IMG_TIMEOUT,
-        onresponse: (x) => (x.status >= 200 && x.status < 300 && x.response
-          ? fin(res, x.response)
-          : fin(rej, Object.assign(new Error('HTTP ' + x.status), { status: x.status }))),
-        onerror: (x) => fin(rej, Object.assign(new Error('network error'), { status: x && x.status })),
-        ontimeout: () => fin(rej, new Error('timeout')),
-        onabort: () => fin(rej, new Error('aborted'))
-      });
+      const w = setTimeout(() => fin(rej, new Error('GM_xmlhttpRequest stall (>20s)')), 20000);
+      const ok = (x) => {
+        if (!logged) { logged = true; log('GM response', x.status, typeof x.response, x.response && x.response.size || (x.response && x.response.byteLength) || 0); }
+        if (x && x.status >= 200 && x.status < 300 && x.response != null) {
+          toBytes(x).then(fin.bind(null, res), (e) => fin(rej, e));
+        } else {
+          fin(rej, Object.assign(new Error('HTTP ' + (x && x.status)), { status: x && x.status }));
+        }
+      };
+      try {
+        GM_xmlhttpRequest({
+          method: 'GET', url, responseType: 'arraybuffer', timeout: timeout,
+          onload: ok,          // Tampermonkey
+          onresponse: ok,      // Violentmonkey / Greasemonkey
+          onerror: (x) => fin(rej, Object.assign(new Error('network error'), { status: x && x.status })),
+          ontimeout: () => fin(rej, new Error('timeout')),
+          onabort: () => fin(rej, new Error('aborted'))
+        });
+      } catch (e) {
+        fin(rej, e);
+      }
     });
+  }
+
+  async function gmGet(url) {
+    try {
+      return await gmGetOnce(url, IMG_TIMEOUT);
+    } catch (e) {
+      log('retry gambar:', e.message);
+      await new Promise((r) => setTimeout(r, 600));
+      return await gmGetOnce(url, IMG_TIMEOUT + 10000);
+    }
   }
 
   function saveBlob(blob, name) {
@@ -249,13 +284,14 @@
   const fill = el('div', 'width:0%;height:100%;background:#22c55e;transition:width .2s');
   const badge = el('span', 'font-size:11px;padding:2px 8px;border-radius:999px;background:#1f2937');
   bar.appendChild(fill);
-  chip.append(label, bar, badge, el('span', 'font-size:10px;opacity:.55', 'v1.1.3'));
+  chip.append(label, bar, badge, el('span', 'font-size:10px;opacity:.55', 'v1.1.4'));
   document.body.appendChild(chip);
 
   const progress = (pct, color) => { fill.style.width = pct + '%'; fill.style.background = color || '#22c55e'; };
 
   let page = null;
   let run = null;
+  let phaseText = 'siap';
 
   async function loadMeta(p) {
     if (p.loading) return;
@@ -303,8 +339,10 @@
     const { ch, pad, ext } = p.meta;
     const total = +ch.dirRan || 0;
     let completed = 0;
+    let failed = 0;
 
     const say = (text, color) => {
+      phaseText = text;
       if (p !== page) return;
       label.textContent = text;
       progress(total ? 100 * completed / total : 0, color);
@@ -353,9 +391,10 @@
             completed++;
           } catch (e) {
             log('gagal hlm ' + n, e.message);
+            failed++;
             completed++;
           }
-          say('unduh ' + completed + '/' + total + '...');
+          say('unduh ' + completed + '/' + total + (failed ? ' (' + failed + ' gagal)' : '') + '...');
         }
       }
       const workers = [];
@@ -397,7 +436,7 @@
   chip.addEventListener('click', () => {
     if (held) { held = false; return; }
     if (!page || !hasXhr) return;
-    if (run) { label.textContent = '\u23f3 sedang jalan... (tahan = stop)'; return; }
+    if (run) { label.textContent = phaseText + ' (tahan = stop)'; return; }
     if (page.zipBlob) {
       saveBlob(page.zipBlob, page.zipName);
       label.textContent = '\u2713 simpan ulang ' + page.zipName;
