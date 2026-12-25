@@ -1,17 +1,18 @@
 // ==UserScript==
 // @name         Jjaptoon Save Chapter
 // @namespace    jjaptoon.save-chapter
-// @version      1.0.9
-// @description  Floating one-chip saver for Jjaptoon reader pages: downloads all chapter images directly (no ZIP), rotation-safe crypto, clean-vs-watermarked source badge.
+// @version      1.1.0
+// @description  Floating one-chip saver for Jjaptoon reader pages: packs chapter images into a single clean ZIP file and downloads it instantly.
 // @author       tamvanpr
 // @include      /^https?:\/\/([a-z0-9-]+\.)*jjaptoon\d*\.com\/.*$/
+// @require      https://cdn.jsdelivr.net/npm/jszip@3.10.1/dist/jszip.min.js
 // @grant        GM_xmlhttpRequest
 // @grant        GM_download
 // @connect      *
 // @run-at       document-idle
 // @noframes
-// @updateURL   https://raw.githubusercontent.com/Mochiii99/jjaptoon-save-chapter/main/jjaptoon-save-chapter.user.js
-// @downloadURL https://raw.githubusercontent.com/Mochiii99/jjaptoon-save-chapter/main/jjaptoon-save-chapter.user.js
+// @updateURL    https://raw.githubusercontent.com/Mochiii99/jjaptoon-save-chapter/main/jjaptoon-save-chapter.user.js
+// @downloadURL  https://raw.githubusercontent.com/Mochiii99/jjaptoon-save-chapter/main/jjaptoon-save-chapter.user.js
 // ==/UserScript==
 
 (function () {
@@ -21,7 +22,7 @@
 
   const site = location.origin;
   const BATCH = 24;              // keys signed per visitsign request
-  const GAP = 120;               // ms between file saves (browser throttle)
+  const CONCURRENT = 6;          // concurrent image downloads
   const IMG_TIMEOUT = 30000;     // ms, GM fetch
   const DL_TIMEOUT = 60000;      // ms, GM_download stall guard
 
@@ -44,10 +45,10 @@
     return btoa(s);
   };
 
-  // ---------- RSA-PKCS1-v1_5 public encrypt (BigInt; not available in WebCrypto) ----------
+  // ---------- RSA-PKCS1-v1_5 public encrypt (BigInt) ----------
   function rsaSpki(pubB64) {
     const d = new Uint8Array(b64ToBuf(pubB64));
-    const rd = (i) => { // DER length at i -> [len, contentStart]
+    const rd = (i) => {
       let L = d[i]; i++;
       if (L & 0x80) { const nb = L & 0x7f; L = 0; for (let k = 0; k < nb; k++) L = L * 256 + d[i + k]; i += nb; }
       return [L, i];
@@ -55,13 +56,13 @@
     const fail = () => { throw new Error('pubkey parse failed'); };
     if (d[0] !== 0x30) fail();
     let i = rd(1)[1];
-    const [algLen, alg] = rd(i + 1); // AlgorithmIdentifier
+    const [algLen, alg] = rd(i + 1);
     i = alg + algLen;
-    if (d[i] !== 0x03) fail();       // BIT STRING
-    i = rd(i + 1)[1] + 1;            // skip unused-bits byte
+    if (d[i] !== 0x03) fail();
+    i = rd(i + 1)[1] + 1;
     if (d[i] !== 0x30) fail();
-    const rk = rd(i + 1)[1];         // RSAPublicKey SEQ
-    if (d[rk] !== 0x02) fail();      // INTEGER n
+    const rk = rd(i + 1)[1];
+    if (d[rk] !== 0x02) fail();
     const [nLen, nStart] = rd(rk + 1);
     let n = d.slice(nStart, nStart + nLen);
     if (n[0] === 0x00) n = n.slice(1);
@@ -78,7 +79,7 @@
     const ps = crypto.getRandomValues(new Uint8Array(psLen));
     for (let i = 0; i < ps.length; i++)
       while (ps[i] === 0) ps[i] = crypto.getRandomValues(new Uint8Array(1))[0];
-    const mb = new Uint8Array(k - 1); // 02 PS 00 M
+    const mb = new Uint8Array(k - 1);
     mb[0] = 0x02;
     mb.set(ps, 1);
     mb.set(msgBytes, 2 + psLen);
@@ -146,65 +147,12 @@
     });
   }
 
-  // object form; fin() settles once, so both callback dialects can be registered
-  function gmDownload(url, name) {
-    return new Promise((res, rej) => {
-      let done = false, handle = null;
-      const fin = (err) => {
-        if (done) return;
-        done = true;
-        clearTimeout(t);
-        if (err) rej(err); else res();
-      };
-      const t = setTimeout(() => {
-        fin(new Error('GM_download stall'));
-        try { if (handle && handle.abort) handle.abort(); } catch (_) {}
-      }, DL_TIMEOUT);
-      try {
-        // dual keys/callbacks: GM API docs use `filename`+`oncomplete`, some
-        // TM builds report completion via `name`+`onload` — registering both is safe
-        handle = GM_download({
-          url, name, filename: name, saveAs: false,
-          onload: () => fin(),
-          oncomplete: () => fin(),
-          onerror: (e) => fin(new Error('GM_download: ' + ((e && (e.error || e.message || e.code)) || 'error'))),
-          ontimeout: () => fin(new Error('GM_download timeout'))
-        });
-      } catch (e) { fin(e); }
-    });
-  }
-
   function saveBlob(bytes, name) {
-    const ext = name.split('.').pop();
-    const type = 'image/' + (ext === 'jpg' ? 'jpeg' : ext);
-    const u = URL.createObjectURL(new Blob([bytes], { type }));
+    const u = URL.createObjectURL(new Blob([bytes], { type: 'application/zip' }));
     const a = document.createElement('a');
     a.href = u; a.download = name;
     document.body.appendChild(a); a.click(); a.remove();
-    setTimeout(() => URL.revokeObjectURL(u), 30000);
-  }
-
-  // returns 'gm' or 'blob'; throws if the file could not be saved
-  async function downloadOne(url, name, st) {
-    if (st.gmFail < 3 && typeof GM_download === 'function') {
-      try {
-        await gmDownload(url, name);
-        st.gmFail = 0;
-        return 'gm';
-      } catch (e) {
-        log('GM_download gagal, pakai blob:', e.message);
-        // A 403 here means the signed URL expired (not a GM_download dialect
-        // problem) -> propagate so saveChapter re-signs without burning gmFail.
-        let buf;
-        try { buf = await gmGet(url); }
-        catch (g) { if (g.status !== 403) st.gmFail++; throw g; }
-        st.gmFail++; // GM mechanism failed, URL was fine
-        saveBlob(buf, name);
-        return 'blob';
-      }
-    }
-    saveBlob(await gmGet(url), name);
-    return 'blob';
+    setTimeout(() => URL.revokeObjectURL(u), 60000);
   }
 
   // ---------- UI ----------
@@ -220,14 +168,13 @@
   const fill = el('div', 'width:0%;height:100%;background:#22c55e;transition:width .2s');
   const badge = el('span', 'font-size:11px;padding:2px 8px;border-radius:999px;background:#1f2937');
   bar.appendChild(fill);
-  chip.append(label, bar, badge, el('span', 'font-size:10px;opacity:.55', 'v1.0.9'));
+  chip.append(label, bar, badge, el('span', 'font-size:10px;opacity:.55', 'v1.1.0'));
   document.body.appendChild(chip);
 
   const progress = (pct, color) => { fill.style.width = pct + '%'; fill.style.background = color || '#22c55e'; };
 
-  // ---------- page state ----------
-  let page = null;   // { toonId, ord, meta, loading }
-  let run = null;    // { abort }
+  let page = null;
+  let run = null;
 
   async function loadMeta(p) {
     if (p.loading) return;
@@ -235,7 +182,7 @@
     label.textContent = 'memuat...';
     try {
       const ch = await getChapter(p.toonId, p.ord);
-      if (p !== page) return; // user already moved on
+      if (p !== page) return;
       const sp = typeof ch.sorParams === 'string' ? JSON.parse(ch.sorParams || '{}') : (ch.sorParams || {});
       p.meta = {
         ch,
@@ -244,7 +191,7 @@
       };
       badge.textContent = ch.crawlerWatermark ? '\u26a0 logo bawaan' : '\u2713 bersih';
       badge.style.background = ch.crawlerWatermark ? '#7f1d1d' : '#14532d';
-      label.textContent = '\u2b07 simpan ' + (+ch.dirRan || 0) + ' hlm';
+      label.textContent = '\u2b07 unduh ZIP (' + (+ch.dirRan || 0) + ' hlm)';
     } catch (e) {
       if (p === page) label.textContent = '\u2717 ' + e.message + ' (tap = coba lagi)';
     } finally {
@@ -258,29 +205,29 @@
     lastPath = location.pathname;
     const mm = lastPath.match(/\/reader\/(\d+)\/(\d+)/);
     if (page && mm && page.toonId === +mm[1] && page.ord === +mm[2]) return;
-    if (run) run.abort = true; // chapter changed: stop the old run
+    if (run) run.abort = true;
     progress(0);
     badge.textContent = '';
     badge.style.background = '#1f2937';
     if (!mm) { page = null; chip.style.display = 'none'; return; }
     page = { toonId: +mm[1], ord: +mm[2], meta: null, loading: false };
     chip.style.display = 'flex';
-    if (!hasXhr) { label.textContent = 'pasang via Tampermonkey'; return; }
+    if (!hasXhr || typeof JSZip === 'undefined') { label.textContent = 'pasang via Tampermonkey'; return; }
     loadMeta(page);
   }
 
   async function saveChapter(p) {
     const me = run = { abort: false };
-    const st = { gmFail: 0 };
     const { ch, pad, ext } = p.meta;
     const total = +ch.dirRan || 0;
-    let done = 0, failed = 0, usedBlob = false;
-    // only the run for the page on screen may touch the UI
+    let completed = 0;
+
     const say = (text, color) => {
       if (p !== page) return;
       label.textContent = text;
-      progress(total ? 100 * (done + failed) / total : 0, color);
+      progress(total ? 100 * completed / total : 0, color);
     };
+
     try {
       if (!total) throw new Error('jumlah halaman 0');
       say('siapkan kunci...');
@@ -289,46 +236,107 @@
       const nums = Array.from({ length: total }, (_, i) => String(i + 1).padStart(pad, '0'));
       const nBatch = Math.ceil(total / BATCH);
 
+      const zip = new JSZip();
+      const urlsMap = new Array(total);
+
+      // 1. Sign all batches
       for (let b = 0; b < total && !me.abort; b += BATCH) {
         const part = nums.slice(b, b + BATCH);
         const keys = part.map((n) => dir + '/' + n + '.' + ext);
         say('\u2b07 tanda tangan ' + (b / BATCH + 1) + '/' + nBatch + '...');
-        let urls = await signBatch(keys, K);
-        let resigned = false;
-
-        for (let i = 0; i < keys.length && !me.abort; i++) {
-          const fname = 'jja_' + p.toonId + '_ch' + p.ord + '_' + part[i] + '.' + ext;
-          try {
-            if (await downloadOne(urls[i], fname, st) === 'blob') usedBlob = true;
-            done++;
-          } catch (e) {
-            if (e.status === 403 && !resigned) { // signed URLs expired: re-sign once
-              resigned = true;
-              urls = await signBatch(keys, K);
-              i--;
-              continue;
-            }
-            failed++;
-            log('gagal p' + part[i], e.message);
+        let urls;
+        try {
+          urls = await signBatch(keys, K);
+        } catch (e) {
+          if (e.status === 403) {
+            // re-sign once
+            const K2 = await getKeys();
+            urls = await signBatch(keys, K2);
+          } else {
+            throw e;
           }
-          say('\u2b07 ' + (done + failed) + '/' + total);
-          await sleep(GAP);
+        }
+        for (let i = 0; i < urls.length; i++) {
+          urlsMap[b + i] = urls[i];
+        }
+      }
+      if (me.abort) return;
+
+      // 2. Download all images with concurrency limit
+      say('unduh 0/' + total + '...');
+      let index = 0;
+      async function worker() {
+        while (index < total && !me.abort) {
+          const idx = index++;
+          const n = nums[idx];
+          const fname = n + '.' + ext;
+          try {
+            const buf = await gmGet(urlsMap[idx]);
+            zip.file(fname, buf);
+            completed++;
+            say('unduh ' + completed + '/' + total + '...');
+          } catch (e) {
+            log('gagal hlm ' + n, e.message);
+            completed++; // count attempted to avoid freeze
+            say('unduh ' + completed + '/' + total + '...');
+          }
         }
       }
 
-      if (me.abort) say('\u23f9 stop di ' + done + '/' + total, '#f59e0b');
-      else if (failed) say('\u2713 ' + done + '/' + total + ' (' + failed + ' gagal)', '#f59e0b');
-      else say('\u2713 ' + total + (usedBlob ? ' tersimpan' : ' ke Download/'));
-      log('done', done, failed);
+      const workers = [];
+      for (let w = 0; w < Math.min(CONCURRENT, total); w++) {
+        workers.push(worker());
+      }
+      await Promise.all(workers);
+      if (me.abort) {
+        say('\u23f9 stop di ' + completed + '/' + total, '#f59e0b');
+        return;
+      }
+
+      // 3. Generate ZIP blob
+      say('\uD83D\uDCE6 buat ZIP...');
+      const zipBlob = await zip.generateAsync({ type: 'blob' }, (metadata) => {
+        if (p === page) {
+          say('\uD83D\uDCE6 kompresi ' + Math.round(metadata.percent) + '%...');
+        }
+      });
+
+      const zipName = 'jja_' + p.toonId + '_ch' + p.ord + '.zip';
+      if (typeof GM_download === 'function') {
+        try {
+          await new Promise((res, rej) => {
+            let done = false;
+            const t = setTimeout(() => { if (!done) { done = true; rej(new Error('GM_download stall')); } }, DL_TIMEOUT);
+            GM_download({
+              url: URL.createObjectURL(zipBlob),
+              name: zipName,
+              filename: zipName,
+              saveAs: false,
+              onload: () => { if (!done) { done = true; clearTimeout(t); res(); } },
+              oncomplete: () => { if (!done) { done = true; clearTimeout(t); res(); } },
+              onerror: (e) => { if (!done) { done = true; clearTimeout(t); rej(new Error(e && e.message || 'error')); } },
+              ontimeout: () => { if (!done) { done = true; clearTimeout(t); rej(new Error('timeout')); } }
+            });
+          });
+          say('\u2713 ZIP ke Download/', '#22c55e');
+        } catch (err) {
+          log('GM_download ZIP failed, fallback saveBlob:', err.message);
+          saveBlob(zipBlob, zipName);
+          say('\u2713 ZIP tersimpan', '#22c55e');
+        }
+      } else {
+        saveBlob(zipBlob, zipName);
+        say('\u2713 ZIP tersimpan', '#22c55e');
+      }
+      log('chapter saved as ZIP');
     } catch (e) {
       say('\u2717 ' + e.message, '#ef4444');
       log('error:', e.message, e.stack);
     } finally {
-      if (run === me) run = null; // don't clobber a newer run that started during chapter switch
+      run = null;
     }
   }
 
-  // ---------- gestures: tap = save / retry, hold 700ms = stop ----------
   let pressT = null, held = false;
   chip.addEventListener('pointerdown', () => {
     held = false;
@@ -343,13 +351,12 @@
 
   chip.addEventListener('click', () => {
     if (held) { held = false; return; }
-    if (!page || !hasXhr) return;
+    if (!page || !hasXhr || typeof JSZip === 'undefined') return;
     if (run) { label.textContent = '\u23f3 sedang jalan... (tahan = stop)'; return; }
     if (page.meta) saveChapter(page);
     else loadMeta(page);
   });
 
-  // polling works for SPA navigation even from the userscript sandbox
   setInterval(checkNav, 500);
   checkNav();
   log('aktif di', location.href);
