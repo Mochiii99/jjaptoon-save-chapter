@@ -6,7 +6,7 @@ Tampermonkey userscript untuk menyimpan semua gambar chapter Jjaptoon ke folder 
 
 1. Pasang [Tampermonkey](https://www.tampermonkey.net/) di browser.
 2. Buka URL install:
-   https://cdn.jsdelivr.net/gh/Mochiii99/jjaptoon-save-chapter@f5e3a6ee/jjaptoon-save-chapter.user.js
+   https://raw.githubusercontent.com/Mochiii99/jjaptoon-save-chapter/main/jjaptoon-save-chapter.user.js
 3. Tampermonkey akan menampilkan dialog instalasi → klik **Install**.
 4. Buka halaman reader Jjaptoon (`/reader/<toonId>/<ord>`). Chip hitam kecil muncul di pojok kanan-bawah.
 5. Ketuk chip → gambar diunduh dan dikemas jadi satu `.zip`; ketuk lagi untuk menyimpan ulang ZIP yang sudah jadi; **tahan 700 ms** untuk menghentikan proses.
