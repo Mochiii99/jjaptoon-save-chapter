@@ -10,8 +10,8 @@
 // @connect      *
 // @run-at       document-idle
 // @noframes
-// @updateURL    https://raw.githubusercontent.com/Mochiii99/jjaptoon-save-chapter/main/jjaptoon-save-chapter.user.js
-// @downloadURL  https://raw.githubusercontent.com/Mochiii99/jjaptoon-save-chapter/main/jjaptoon-save-chapter.user.js
+// @updateURL    https://cdn.jsdelivr.net/gh/Mochiii99/jjaptoon-save-chapter@main/jjaptoon-save-chapter.user.js
+// @downloadURL  https://cdn.jsdelivr.net/gh/Mochiii99/jjaptoon-save-chapter@main/jjaptoon-save-chapter.user.js
 // ==/UserScript==
 
 (function () {
